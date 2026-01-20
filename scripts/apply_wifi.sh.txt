@@ -1,0 +1,4 @@
+#!/bin/bash
+# Skrypt dla Pythona do restartowania sieci
+bash /opt/router/scripts/ap_setup.sh
+bash /opt/router/scripts/dnsmasq.sh
