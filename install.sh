@@ -1,62 +1,32 @@
 #!/bin/bash
 
-# --- 0. Root Check ---
+# --- 0. Sprawdzenie ROOTa ---
 if [ ! "$UID" -eq 0 ]; then
-    echo "URUCHOM JAKO ROOT: sudo bash install_fix.sh"
+    echo "URUCHOM JAKO ROOT: sudo bash install.sh"
     exit 1
 fi
 
-echo "--- START: Instalacja z naprawą pliku lighttpd.sh ---"
+echo "--- START: Instalacja Routera (Wersja Poprawiona) ---"
 
-# --- 1. CHIRURGIA: NAPRAWIAMY PLIK 'scripts/lighttpd.sh' ---
-echo "[1/7] Modyfikacja skryptu lighttpd.sh (usuwamy szkodliwy fragment)..."
+# --- 1. Naprawa plików (Zastępuje brakujące dos2unix) ---
+echo "[1/8] Naprawianie formatowania plików (CRLF -> LF)..."
+# Używamy sed, bo jest w każdym systemie, a dos2unix trzeba instalować
+sed -i 's/\r$//' scripts/*.sh 2>/dev/null
+sed -i 's/\r$//' cgi-bin/router_api.py 2>/dev/null
+sed -i 's/\r$//' *.py 2>/dev/null
+chmod +x scripts/*.sh
 
-# Nadpisujemy ten plik wersją BEZPIECZNĄ.
-# Zostawiamy generowanie certyfikatów, ale wywalamy konfigurację serwera.
-cat > scripts/lighttpd.sh <<EOF
-#!/bin/bash
-echo "INFO: Generowanie certyfikatów SSL (Bezpieczna wersja)..."
-
-# Instalacja narzędzi SSL (jeśli brakuje)
-apt-get install -y lighttpd-mod-openssl openssl
-
-# Ścieżki
-cert_path=/etc/lighttpd/router.pem
-key_path=/etc/lighttpd/router.key
-tls_combo=/etc/lighttpd/lighttpd.pem
-
-# Generowanie kluczy (TO JEST DOBRE, TO ZOSTAWIAMY)
-mkdir -p /etc/lighttpd
-openssl req -new -x509 -newkey rsa:2048 -nodes -days 365 \\
-  -keyout \${key_path} \\
-  -out \${cert_path} \\
-  -subj "/CN=router.local" 2>/dev/null
-
-# Łączenie kluczy
-if [ \$? -eq 0 ]; then
-    cat \${cert_path} \${key_path} > \${tls_combo}
-    rm -f \${cert_path} \${key_path}
-    chmod 400 \${tls_combo}
-    echo "INFO: Certyfikaty wygenerowane pomyślnie."
-else
-    echo "ERROR: Błąd generowania certyfikatów."
-fi
-
-# KONIEC SKRYPTU - Usunęliśmy część, która nadpisywała lighttpd.conf!
-EOF
-
-chmod +x scripts/lighttpd.sh
-echo "   -> Plik naprawiony. Teraz jest bezpieczny."
-
-# --- 2. INSTALACJA PAKIETÓW ---
-echo "[2/7] Instalacja pakietów..."
+# --- 2. Instalacja Pakietów ---
+echo "[2/8] Aktualizacja i instalacja pakietów..."
 apt-get update
-apt-get install -y lighttpd python3 hostapd dnsmasq git iptables netfilter-persistent lighttpd-mod-openssl
+# Dodajemy net-tools dla komendy 'ifconfig' i 'netstat'
+apt-get install -y lighttpd python3 hostapd dnsmasq iptables netfilter-persistent lighttpd-mod-openssl net-tools
 
-# --- 3. KONFIGURACJA LIGHTTPD (Nasza, poprawna) ---
-echo "[3/7] Konfiguracja serwera WWW..."
+# --- 3. Konfiguracja Serwera WWW (Lighttpd) ---
+echo "[3/8] Konfiguracja Lighttpd..."
 systemctl stop lighttpd
 
+# Tworzymy config, który pozwala na CGI wewnątrz folderu html
 cat > /etc/lighttpd/lighttpd.conf <<EOF
 server.modules = (
     "mod_indexfile",
@@ -75,77 +45,112 @@ server.username         = "www-data"
 server.groupname        = "www-data"
 server.port             = 80
 
-# Ładujemy certyfikaty (ale na razie nie wymuszamy HTTPS, żeby działało łatwo)
+# Obsługa plików index
+index-file.names        = ( "index.html", "index.lighttpd.html" )
+
+# Obsługa Pythona
+cgi.assign              = ( ".py" => "/usr/bin/python3" )
+
+# Włączenie SSL (opcjonalne, odkomentuj jeśli masz certyfikaty)
 # \$SERVER["socket"] == ":443" {
 #     ssl.engine = "enable"
 #     ssl.pemfile = "/etc/lighttpd/lighttpd.pem"
 # }
 
 include_shell "/usr/share/lighttpd/create-mime.conf.pl"
-index-file.names        = ( "index.html" )
-cgi.assign              = ( ".py" => "/usr/bin/python3" )
 include "/etc/lighttpd/conf-enabled/*.conf"
 EOF
 
-lighty-enable-mod cgi
+# Włączamy moduł CGI
+lighty-enable-mod cgi 2>/dev/null
 
-# --- 4. KOPIOWANIE PLIKÓW STRONY ---
-echo "[4/7] Wgrywanie strony..."
+# --- 4. Instalacja Strony WWW ---
+echo "[4/8] Kopiowanie plików strony..."
 rm -rf /var/www/html/*
-if [ -d "www/html" ]; then cp -r www/html/* /var/www/html/;
-elif [ -d "www" ]; then cp -r www/* /var/www/html/;
-elif [ -d "html" ]; then cp -r html/* /var/www/html/; fi
+mkdir -p /var/www/html/cgi-bin
 
-[ -f "/var/www/html/web_app.html" ] && mv /var/www/html/web_app.html /var/www/html/index.html
-rm -f /var/www/html/index.lighttpd.html
+# Kopiowanie (obsługa różnych struktur folderów)
+if [ -d "www/html" ]; then 
+    cp -r www/html/* /var/www/html/
+elif [ -d "www" ]; then 
+    cp -r www/* /var/www/html/
+else 
+    cp index.html /var/www/html/ 2>/dev/null
+fi
 
-# --- 5. BACKEND PYTHON ---
-echo "[5/7] Backend Python..."
-mkdir -p /usr/lib/cgi-bin/
-[ -f "cgi-bin/router_api.py" ] && cp cgi-bin/router_api.py /usr/lib/cgi-bin/
-sed -i 's/\r$//' /usr/lib/cgi-bin/router_api.py 2>/dev/null
-sed -i 's/DEV_MODE = True/DEV_MODE = False/g' /usr/lib/cgi-bin/router_api.py 2>/dev/null
-chmod +x /usr/lib/cgi-bin/router_api.py
+# Upewniamy się, że index jest na miejscu
+if [ -f "index.html" ]; then
+    cp index.html /var/www/html/index.html
+fi
 
-# --- 6. UPRAWNIENIA ---
-echo "[6/7] Uprawnienia..."
+# --- 5. Instalacja Backend (Python) ---
+echo "[5/8] Instalacja Backend API..."
+# Kopiujemy do /var/www/html/cgi-bin/ bo tam szuka go Twój HTML
+if [ -f "cgi-bin/router_api.py" ]; then
+    cp cgi-bin/router_api.py /var/www/html/cgi-bin/router_api.py
+elif [ -f "router_api.py" ]; then
+    cp router_api.py /var/www/html/cgi-bin/router_api.py
+fi
+
+# Naprawa skryptu Pythona w miejscu docelowym
+sed -i 's/\r$//' /var/www/html/cgi-bin/router_api.py
+sed -i 's/DEV_MODE = True/DEV_MODE = False/g' /var/www/html/cgi-bin/router_api.py
+chmod +x /var/www/html/cgi-bin/router_api.py
+
+# --- 6. Uprawnienia (SUDO dla www-data) ---
+echo "[6/8] Nadawanie uprawnień specjalnych..."
 cat > /etc/sudoers.d/router-web-ui << EOF
 www-data ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart hostapd
 www-data ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart dnsmasq
 www-data ALL=(ALL) NOPASSWD: /usr/bin/ip
 www-data ALL=(ALL) NOPASSWD: /usr/bin/tee
-www-data ALL=(ALL) NOPASSWD: /usr/bin/rm
+www-data ALL=(ALL) NOPASSWD: /usr/bin/cp
+www-data ALL=(ALL) NOPASSWD: /usr/bin/chmod
 EOF
 chmod 0440 /etc/sudoers.d/router-web-ui
+
+# Uprawnienia do plików www
 chown -R www-data:www-data /var/www/html
 chmod -R 755 /var/www/html
-mkdir -p /etc/hostapd
-chmod 777 /etc/hostapd
+# Uprawnienia do configu hostapd (żeby python mógł czytać)
+chmod 644 /etc/hostapd/hostapd.conf 2>/dev/null
 
-# --- 7. URUCHAMIANIE SKRYPTÓW (Teraz bezpieczne!) ---
-echo "[7/7] Uruchamianie skryptów z folderu scripts/..."
-# Teraz możemy bezpiecznie uruchomić WSZYSTKIE skrypty,
-# bo lighttpd.sh został "rozbrojony" w kroku 1.
+# --- 7. Uruchamianie Systemu ---
+echo "[7/8] Uruchamianie usług sieciowych..."
+
+# Uruchamiamy Twoje skrypty
 if [ -d "scripts" ]; then
-    chmod +x scripts/*.sh
-    for script in scripts/*.sh; do
-        if [ -f "$script" ]; then
-            echo "   -> Uruchamiam: $script"
-            bash "$script" || echo "   (Ignoruję błąd)"
-        fi
-    done
+    bash scripts/interfaces_setup.sh 2>/dev/null
+    bash scripts/dnsmasq.sh 2>/dev/null
+    # Ważne: ap_setup.sh jest lepszy niż hostapd.sh bo ma fix dla Unisoc
+    if [ -f "scripts/ap_setup.sh" ]; then
+        bash scripts/ap_setup.sh 2>/dev/null
+    else
+        bash scripts/hostapd.sh 2>/dev/null
+    fi
+    bash scripts/iptables.sh 2>/dev/null
 fi
 
-# Fix dla hostapd na VM
-if [ ! -f /etc/hostapd/hostapd.conf ]; then
-    echo "interface=wlan0" > /etc/hostapd/hostapd.conf
-    chmod 666 /etc/hostapd/hostapd.conf
-fi
+# --- 8. FIX INTERNETU (NAT) ---
+echo "[8/8] Włączanie Internetu..."
+# Wymuszamy przekazywanie pakietów
+echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-ip-forward.conf
+sysctl -p /etc/sysctl.d/99-ip-forward.conf
 
-systemctl unmask lighttpd
+# Wymuszamy maskaradę na interfejsie kablowym (wykrywanie eth0 lub end0)
+WAN_IFACE=$(ip -o link show | awk -F': ' '{print $2}' | grep -v "lo\|wlan\|tun" | head -n1)
+if [ -z "$WAN_IFACE" ]; then WAN_IFACE="end0"; fi
+
+echo "Wykryto interfejs WAN: $WAN_IFACE"
+iptables -t nat -A POSTROUTING -o $WAN_IFACE -j MASQUERADE
+netfilter-persistent save 2>/dev/null
+
+# Restart wszystkiego
+systemctl restart systemd-networkd
+systemctl restart hostapd
+systemctl restart dnsmasq
 systemctl restart lighttpd
 
-echo "-----------------------------------------------------"
-echo " GOTOWE! Certyfikaty wygenerowane, config poprawny."
-echo " Wejdź na: http://localhost"
-echo "-----------------------------------------------------"
+echo "=========================================="
+echo " GOTOWE! Adres panelu: http://192.168.0.1"
+echo "=========================================="
